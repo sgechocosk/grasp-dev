@@ -12,26 +12,51 @@ import { observeProvider, type CallInfo } from '../providers/observe';
 import type { ProviderRegistry } from '../providers/provider';
 import { displayPath, resolvePath, ToolRegistry } from '../tools/tool';
 import { ASK_INSTRUCTIONS, createAskUserTool, type AskQuestion } from '../understand/askUser';
-import { coerceLevel, type LearnerLevel } from '../understand/lib/level';
+import { coerceLevel, LEVEL_LABEL, type LearnerLevel } from '../understand/lib/level';
 import { createAsker } from '../understand/llm';
-import { UnderstandSession, type WalkMessage } from '../understand/session';
+import { UnderstandSession, type ReviewMode, type WalkMessage } from '../understand/session';
 import { renderHtml } from './html';
 import type { HostMessage, PermissionView, TranscriptItem, ViewState, WebviewMessage } from './protocol';
 
 const SECRET_KEY = 'graspDev.openaiApiKey';
 const MODE_KEY = 'graspDev.permissionMode';
 const LEVEL_KEY = 'graspDev.level';
+/** 動作モード (問いあり / 問いなし)。権限モード (MODE_KEY) とは別の設定 */
+const REVIEW_MODE_KEY = 'graspDev.reviewMode';
+const REVIEW_MODES: ReviewMode[] = ['quiz', 'plain'];
+const REVIEW_MODE_LABEL: Record<ReviewMode, string> = { quiz: '問いあり', plain: '問いなし' };
 
-/** 出力パネルに残す、利用者の操作の名前。ここに無い種類のメッセージ (画面の準備・ファイルを開くなど) は記録しない */
+/** 字下げして、2行目以降に続ける */
+const indent = (text: string): string => text.split('\n').map((l) => `  ${l}`).join('\n');
+
+/** 質問・ヒントなどの対象のカードを、記録用の言葉にする */
+function targetLabel(target: unknown): string {
+  const t = target as { kind?: unknown; index?: unknown } | undefined;
+  switch (t?.kind) {
+    case 'start': return '最初のカード';
+    case 'step': return `ステップ ${Number(t.index) + 1}`;
+    case 'recap': return 'まとめ';
+    case 'final': return '最後のカード';
+    default: return '不明なカード';
+  }
+}
+
+/**
+ * 出力パネルに残す、利用者の操作。ここに無い種類のメッセージ (画面の準備・設定の保存など) は記録しない。
+ * ユーザ実験であとから追えるよう、依頼文・回答の内容なども書く (API キーは書かない)。
+ */
 const OPERATIONS: Partial<Record<WebviewMessage['type'], (m: any) => string>> = {
-  send: () => '依頼を送信',
   stop: () => '停止',
-  ask_response: () => '実装の前に決めることに回答',
+  ask_response: (m) => ['実装の前に決めることに回答', ...(Array.isArray(m.answers) ? m.answers : []).map((a: unknown, i: number) => `  ${i + 1}. ${String(a)}`)].join('\n'),
   walk_answer: (m) => `問いに回答(${Number(m.index) + 1}番目)`,
   walk_recap_answer: () => 'まとめの問いに回答',
   walk_next: () => '次へ進む',
+  walk_hint: (m) => `ヒントを開く(${targetLabel(m.target)}): ${String(m.text ?? '')}`,
+  walk_more: (m) => `くわしくを開く(${targetLabel(m.target)}): ${String(m.label ?? '')}`,
   walk_apply: (m) => (m.overwrite ? '上書きして反映' : '反映'),
   walk_discard: () => '破棄',
+  openFile: (m) => `ファイルを開く: ${String(m.path ?? '')}${Number.isInteger(m.line) ? `:${m.line}` : ''}`,
+  setReviewMode: (m) => `動作モードを切り替え: ${REVIEW_MODE_LABEL[m.mode as ReviewMode] ?? String(m.mode)}`,
 };
 const TEST_MODE_KEY = 'graspDev.testMode';
 /** 画面の画像を最後に保存したフォルダー (次に保存するときの初期位置) */
@@ -86,6 +111,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** 最後の応答の文章 (質問への回答として、問いをたどり終えてから見せる) */
   private lastAnswer = '';
   private runFailed = false;
+  /** 停止で作業が止まった (エージェントの終了の記録に使う) */
+  private runAborted = false;
   /** 利用者の回答を待っている質問 */
   private pendingAsks = new Map<string, (answers: string[] | undefined) => void>();
   private askCount = 0;
@@ -157,8 +184,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   // ---- Webview とのやり取り ----
 
   private async onMessage(m: WebviewMessage): Promise<void> {
-    // 利用者の操作を、時刻つきで出力パネルに残す (何を選んだか・何を書いたかは記録しない)
-    const operation = OPERATIONS[m.type]?.(m as any);
+    // 利用者の操作を、時刻つきで出力パネルに残す
+    const operation = m.type === 'send' ? this.sendLog(m.text) : OPERATIONS[m.type]?.(m as any);
     if (operation) this.writeLog(`操作 ${operation}`);
     switch (m.type) {
       case 'ready': return this.postInit();
@@ -172,6 +199,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return this.postState();
       case 'setLevel':
         await this.context.globalState.update(LEVEL_KEY, coerceLevel(m.level));
+        return this.postState();
+      case 'setReviewMode':
+        // 次の依頼から効く (作業中・取り置き中のものは、依頼を送ったときのモードのまま)
+        if (REVIEW_MODES.includes(m.mode as ReviewMode)) await this.context.globalState.update(REVIEW_MODE_KEY, m.mode);
         return this.postState();
       case 'setTestMode':
         await this.context.globalState.update(TEST_MODE_KEY, !!m.on);
@@ -196,6 +227,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'walk_next':
         this.session?.next();
+        return;
+      case 'walk_hint':
+      case 'walk_more':
+        // 画面の中だけで開くもの。記録 (上の writeLog) のためだけに届く
         return;
       case 'walk_question':
         return this.answerQuestion(m);
@@ -237,6 +272,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const run = new AbortController();
     this.abort = run;
     this.skipConfirm = false;
+    // 動作モードは、依頼を送った時点のものを最後まで使う (途中で切り替えても、この依頼には効かない)
+    const reviewMode = this.reviewMode();
     this.transcript.push({ kind: 'user', text });
     this.post({ type: 'user', text });
     await this.postState();
@@ -249,6 +286,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return this.onAgentEvent({ type: 'error', message: (e as Error).message });
       }
       this.runFailed = false;
+      this.runAborted = false;
       this.lastAnswer = '';
       this.calls.clear();
       // 受け入れ条件が一つに決まらないときに利用者へ尋ねる道具と、その使い方の指示を足す
@@ -269,6 +307,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         emit: (e) => this.onAgentEvent(e),
       });
       await agent.run(text + ideContext(), run.signal);
+      this.writeLog(`エージェントの終了: ${this.runAborted ? '停止' : this.runFailed ? '失敗' : '成功'}`);
 
       // 実行を止めたあとでも、変更の取り置きは最後まで行う
       const after = new AbortController();
@@ -277,7 +316,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const system = await buildSystemPrompt({ cwd, model: CONFIG.model, customInstructions: instructions });
       const asker = createAsker({ provider, model: CONFIG.model, reasoningEffort: CONFIG.reasoningEffort, system, messages: () => this.state.messages });
       const started = await session
-        .endRun({ request: text, asker, level: this.level(), signal: after.signal, failed: this.runFailed })
+        .endRun({ request: text, asker, level: this.level(), signal: after.signal, failed: this.runFailed, reviewMode })
         .catch((e) => {
           this.onAgentEvent({ type: 'error', message: `変更をまとめられませんでした: ${(e as Error).message}` });
           return false;
@@ -298,6 +337,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       rgPath: this.rgPath,
       post: (m) => this.onWalk(m),
       status: (text) => this.post({ type: 'activity', text }),
+      log: (text) => this.writeLog(text),
     });
     return this.session;
   }
@@ -315,12 +355,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private async answerQuestion(m: Extract<WebviewMessage, { type: 'walk_question' }>): Promise<void> {
     const id = String(m.id ?? '');
+    const asked = [
+      `画面の一部を選んで質問(${targetLabel(m.target)}):`,
+      `  選んだ部分: ${String(m.selection ?? '')}`,
+      `  質問: ${String(m.question ?? '') || '(入力なし)'}`,
+    ].join('\n');
     try {
       if (!this.session) throw new Error('この手順はもう終わっているため、質問できません。');
       const text = await this.session.question(Number(m.walk), m.target, m.selection, m.question);
+      this.writeLog(`${asked}\n  答え:\n${indent(indent(text))}`);
       this.post({ type: 'walk_question_answer', id, text });
     } catch (e) {
-      this.post({ type: 'walk_question_answer', id, error: (e as Error)?.message ?? String(e) });
+      const message = (e as Error)?.message ?? String(e);
+      this.writeLog(`${asked}\n  答えられなかった: ${message}`);
+      this.post({ type: 'walk_question_answer', id, error: message });
     }
   }
 
@@ -337,6 +385,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private askUser(questions: AskQuestion[], signal: AbortSignal): Promise<string[] | undefined> {
     const id = `ask${++this.askCount}`;
     const item: TranscriptItem = { kind: 'ask', id, questions };
+    this.writeLog([
+      '実装の前に決めること:',
+      ...questions.flatMap((q, i) => [`  ${i + 1}. ${q.question}`, ...q.options.map((o, k) => `     ${k + 1}) ${o.label}: ${o.detail}`)]),
+    ].join('\n'));
     this.transcript.push(item);
     return new Promise((resolve) => {
       const finish = (answers: string[] | undefined) => {
@@ -397,6 +449,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case 'aborted':
         this.runFailed = true;
+        this.runAborted = true;
         this.transcript.push({ kind: 'info', text: '中断しました。' });
         break;
     }
@@ -405,9 +458,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   // ---- 出力パネルとテストモード ----
 
-  /** 出力パネル「GraspDev」に1行足す (時刻つき) */
+  /** 出力パネル「GraspDev」に1件足す (時刻つき。複数行のときは、2行目から字下げして続ける) */
   private writeLog(line: string): void {
     this.output.appendLine(`${new Date().toLocaleTimeString()} ${line}`);
+  }
+
+  /** 依頼の送信の記録: そのときの動作モード・経験レベルと、依頼文 */
+  private sendLog(text: string): string {
+    return `依頼を送信(動作モード: ${REVIEW_MODE_LABEL[this.reviewMode()]}、経験レベル: ${LEVEL_LABEL[this.level()]})\n  依頼文:\n${indent(indent(String(text ?? '').trim()))}`;
   }
 
   /** テストモード: API を呼ぶ前に、目的・モデル・想定トークン数を見せて確認する */
@@ -464,6 +522,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       permissionMode: this.permissionMode(),
       hasWorkspace: !!this.cwd(),
       level: this.level(),
+      reviewMode: this.reviewMode(),
       testMode: this.testMode(),
     };
   }
@@ -481,7 +540,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     void this.view?.webview.postMessage(message);
   }
 
-  /** 入力欄下のセレクタで選んだ権限モード。未選択なら CONFIG の既定値。 */
+  /** 設定パネルの「コマンド実行前の確認」で選んだ権限モード。未選択なら CONFIG の既定値。 */
   private permissionMode(): PermissionMode {
     const mode = this.context.globalState.get<PermissionMode>(MODE_KEY, CONFIG.permissionMode);
     return MODES.includes(mode) ? mode : 'acceptEdits';
@@ -489,6 +548,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private level(): LearnerLevel {
     return coerceLevel(this.context.globalState.get<string>(LEVEL_KEY, CONFIG.level));
+  }
+
+  /** 設定パネルで選んだ動作モード (問いあり / 問いなし)。未選択なら CONFIG の既定値。 */
+  private reviewMode(): ReviewMode {
+    const mode = this.context.globalState.get<string>(REVIEW_MODE_KEY, CONFIG.reviewMode) as ReviewMode;
+    return REVIEW_MODES.includes(mode) ? mode : 'quiz';
   }
 
   private testMode(): boolean {

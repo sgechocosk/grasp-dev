@@ -8,6 +8,8 @@ import {
 } from './lesson';
 import type { LearnerLevel } from './lib/level';
 import type { Asker } from './llm';
+import { appliedLog, changeLog, recapAnswerLog, recapQuestionLog, reportLog, stepAnswerLog, stepQuestionLog } from './logText';
+import { buildPlain, plainReport } from './plain';
 import { answerQuestion } from './question';
 import { coerceTarget, questionContext } from './questionContext';
 import { buildReading, readingRevealPayload, readingStartPayload, readingStepPayload, type Reading } from './reading';
@@ -32,7 +34,16 @@ export interface SessionOptions {
   rgPath?: string | null;
   post: (message: WalkMessage) => void;
   status: (text: string) => void;
+  /** 出力パネルの操作ログに書く (問い・回答・変更・反映した差分など)。無ければ書かない */
+  log?: (text: string) => void;
 }
+
+/**
+ * 実装が終わったあとの見せ方。
+ * - quiz (問いあり): 手順を組み立て、問い・答え合わせ・まとめをたどってから反映する
+ * - plain (問いなし): 手順も問いも作らず、解説・差分・実行したコマンドを最後のカード1枚に出す
+ */
+export type ReviewMode = 'quiz' | 'plain';
 
 export interface EndRunOptions {
   /** 利用者の依頼文 */
@@ -42,6 +53,8 @@ export interface EndRunOptions {
   signal: AbortSignal;
   /** 中断・エラーで作業が途中で止まった */
   failed: boolean;
+  /** 実装のあとの見せ方 (依頼を送った時点のもの)。既定は問いあり */
+  reviewMode?: ReviewMode;
 }
 
 interface Walk {
@@ -66,6 +79,7 @@ interface Walk {
  * - 実行前: 変更前の状態を控える (取り置き中の変更があれば戻してから続ける)
  * - 実行中: Agent のイベントを記録するだけ (エージェントの入力・ツール・ループには関わらない)
  * - 実行後: 変わったファイルを集めて変更前に戻し、手順と問いを組み立てて提示する
+ *   (問いなしモードでは、手順も問いも作らず、解説と差分を最後のカード1枚に出す)
  * - たどり終えたら: 取り置いた変更をまとめて反映する
  */
 export class UnderstandSession {
@@ -99,7 +113,10 @@ export class UnderstandSession {
       await writeState(this.held.changes, 'after');
       await this.syncFileState(this.held.changes);
       this.held = undefined;
-      if (this.walk) this.closeWalk('continued', '作業を続けます。終わったら、変更全体をあらためてたどります。');
+      if (this.walk) {
+        const plain = this.walk.content.kind === 'lesson' && this.walk.content.plain;
+        this.closeWalk('continued', plain ? '作業を続けます。終わったら、変更全体をあらためて示します。' : '作業を続けます。終わったら、変更全体をあらためてたどります。');
+      }
     }
     this.baseline ??= await Baseline.capture(this.o.cwd);
     const baseline = this.baseline;
@@ -123,9 +140,12 @@ export class UnderstandSession {
     const { baseline, recorder } = this;
     if (!baseline || !recorder) return false;
     const { changes, unheld, committed } = await baseline.collect();
+    this.log(changeLog(changes, unheld, recorder.commands));
+    const plain = opts.reviewMode === 'plain';
     if (changes.length === 0) {
       this.baseline = undefined;
-      if (opts.failed) return false;
+      // 問いなしモードでは、問いを作らず、応答をそのまま表示する
+      if (opts.failed || plain) return false;
       const reading = await buildReading({ cwd: this.o.cwd, request: opts.request, recorder, asker: opts.asker, level: opts.level, signal: opts.signal, onStatus: this.o.status })
         .catch(() => undefined);
       if (!reading) return false;
@@ -139,7 +159,12 @@ export class UnderstandSession {
     this.held = { changes, unheld };
     const base = { cwd: this.o.cwd, request: opts.request, changes, unheld, recorder };
     let lesson: Lesson;
-    if (opts.failed) {
+    if (plain) {
+      lesson = opts.failed
+        ? plainReport(base, recorder.finalText.trim(), '作業が途中で止まりました。ここまでの変更を確認して、反映するか破棄するかを選んでください。')
+        : await buildPlain({ ...base, asker: opts.asker, signal: opts.signal, onStatus: this.o.status });
+      this.log(reportLog(lesson.report ?? ''));
+    } else if (opts.failed) {
       lesson = plainLesson(base, '作業が途中で止まったため、手順は組み立てていません。ここまでの変更を確認して、反映するか破棄するかを選んでください。');
     } else {
       try {
@@ -159,6 +184,10 @@ export class UnderstandSession {
     return true;
   }
 
+  private log(text: string): void {
+    this.o.log?.(text);
+  }
+
   private total(walk: Walk): number {
     return walk.content.kind === 'lesson' ? walk.content.steps.length : walk.content.items.length;
   }
@@ -170,6 +199,8 @@ export class UnderstandSession {
     // 続けて流すレベルでは、次の問いのあるステップ (無ければ、まとめ) まで止まらずに進む
     for (;;) {
       walk.answered = false;
+      const asked = stepQuestionLog(c, walk.index);
+      if (asked) this.log(asked);
       this.o.post({ type: 'walk_step', walk: walk.id, view: c.kind === 'lesson' ? stepPayload(c, walk.index) : readingStepPayload(c, walk.index) });
       if (c.kind !== 'lesson' || hasQuestion(c.steps[walk.index])) return;
       this.answer(walk.index, { blanks: [], next: [] });
@@ -185,6 +216,7 @@ export class UnderstandSession {
     const c = walk.content;
     if (c.recap && !walk.recap) {
       walk.recap = 'asked';
+      this.log(recapQuestionLog(c.recap));
       this.o.post({ type: 'walk_recap', walk: walk.id, view: recapPayload(c.recap, c.kind) });
     } else if (c.kind === 'lesson') this.postFinal();
     else this.finishReading('');
@@ -205,7 +237,10 @@ export class UnderstandSession {
     const a: StepAnswer = { blanks: numbers(answer?.blanks), next: numbers(answer?.next), nextUnknown: !!answer?.nextUnknown, review: numbers(answer?.review) };
     const c = walk.content;
     if (c.kind === 'lesson') walk.concerns.push(...concernsOf(c, index, a));
-    this.o.post({ type: 'walk_reveal', walk: walk.id, view: c.kind === 'lesson' ? revealPayload(c, index, a) : readingRevealPayload(c, index, a) });
+    const view = c.kind === 'lesson' ? revealPayload(c, index, a) : readingRevealPayload(c, index, a);
+    // 問いの無いステップ (差分だけ見せるもの) の答え合わせは、利用者の回答ではないので記録しない
+    if (c.kind === 'reading' || hasQuestion(c.steps[index])) this.log(stepAnswerLog(c, index, view));
+    this.o.post({ type: 'walk_reveal', walk: walk.id, view });
   }
 
   /** まとめの問いへの答えを受けて、答え合わせを見せる */
@@ -214,7 +249,9 @@ export class UnderstandSession {
     const recap = walk?.content.recap;
     if (!walk || !recap || walk.recap !== 'asked') return;
     walk.recap = 'shown';
-    this.o.post({ type: 'walk_recap_reveal', walk: walk.id, view: recapRevealPayload(recap, Array.isArray(picks) ? picks.map(Number) : [], walk.content.kind) });
+    const view = recapRevealPayload(recap, Array.isArray(picks) ? picks.map(Number) : [], walk.content.kind);
+    this.log(recapAnswerLog(recap, view));
+    this.o.post({ type: 'walk_recap_reveal', walk: walk.id, view });
   }
 
   /** 答え合わせのあと、次のステップ (無ければ、まとめ・最後) へ進む */
@@ -289,6 +326,7 @@ export class UnderstandSession {
       return;
     }
     await writePlan(plan);
+    this.log(appliedLog(changes));
     await this.syncFileState(changes);
     // 利用者の編集と合わせたファイルは、モデルが最後に見た内容と違うので、次に編集する前に読み直させる
     for (const c of changes) if (plan.merged.includes(c.rel)) this.o.state.fileState.delete(c.path);

@@ -20,6 +20,8 @@ export interface ViewState {
   hasWorkspace: boolean;
   /** 利用者の経験レベル (beginner / intermediate / advanced) */
   level: string;
+  /** 動作モード (quiz: 問いあり / plain: 問いなし)。権限モード (permissionMode) とは別のもの */
+  reviewMode: string;
   /** テストモード (API を呼ぶ前の確認と、画面の保存ボタン) */
   testMode: boolean;
 }
@@ -61,6 +63,8 @@ export type WebviewMessage =
   | { type: 'setApiKey'; key: string }
   | { type: 'setMode'; mode: string }
   | { type: 'setLevel'; level: string }
+  /** 動作モード (quiz / plain) の切り替え。次の依頼から効く */
+  | { type: 'setReviewMode'; mode: string }
   | { type: 'setTestMode'; on: boolean }
   | { type: 'openFile'; path: string; line?: number }
   /** 問いへの答え。番号は選択肢の位置 (-2 は「わからない」)。review は、場所ごとの判断 */
@@ -68,6 +72,9 @@ export type WebviewMessage =
   /** まとめ (仕組みの説明の空欄) への答え */
   | { type: 'walk_recap_answer'; picks: number[] }
   | { type: 'walk_next' }
+  /** ヒントを開いた / 「くわしく」を開いた (画面の中だけで開くので、記録のために知らせる)。target は walk_question と同じ形 */
+  | { type: 'walk_hint'; walk: number; target: unknown; text: string }
+  | { type: 'walk_more'; walk: number; target: unknown; label: string }
   /**
    * 手順の途中で、画面の一部を選んでする質問 (用語の確認・仕組みの解説)。手順の進み方には関わらない。
    * target は質問したカード ({ kind: 'start' | 'recap' | 'final' } または { kind: 'step', index })

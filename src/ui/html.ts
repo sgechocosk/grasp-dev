@@ -24,6 +24,16 @@ export function renderHtml(o: HtmlOptions): string {
     <button id="keySave">保存</button>
     <button id="settingsClose" class="secondary">閉じる</button>
   </div>
+  <label for="reviewMode">動作モード <span class="hint">(次の依頼から)</span></label>
+  <select id="reviewMode">
+    <option value="quiz">問いあり</option>
+    <option value="plain">問いなし</option>
+  </select>
+  <label for="mode">コマンド実行前の確認</label>
+  <select id="mode">
+    <option value="acceptEdits">コマンド実行前に確認</option>
+    <option value="bypassPermissions">すべて自動許可</option>
+  </select>
   <label for="level">経験レベル</label>
   <select id="level">
     <option value="beginner">基本</option>
@@ -38,10 +48,6 @@ export function renderHtml(o: HtmlOptions): string {
 <div id="composer">
   <textarea id="input" rows="1" placeholder="質問や実装の指示を入力"></textarea>
   <div id="toolbar">
-    <select id="mode" title="権限モード">
-      <option value="acceptEdits">コマンド実行前に確認</option>
-      <option value="bypassPermissions">すべて自動許可</option>
-    </select>
     <span id="meta"></span>
     <button id="capture" class="secondary" title="会話全体を画像として保存します" hidden>画面を保存</button>
     <button id="send">送信</button>

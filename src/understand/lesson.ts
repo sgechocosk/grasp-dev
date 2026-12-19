@@ -104,6 +104,10 @@ export interface Lesson {
   profile: LevelProfile;
   /** まとめ (変更の流れの説明の空欄)。作れなければ無い */
   recap?: Recap;
+  /** 問いなしモード: 手順も問いも作らず、最後のカード1枚だけを見せる */
+  plain?: boolean;
+  /** 問いなしモードで見せる、変更の解説 (Markdown) */
+  report?: string;
 }
 
 export interface LessonDeps {
@@ -827,6 +831,8 @@ export function startPayload(lesson: Lesson): Record<string, unknown> {
     // これからたどるステップの一覧。問いのあるステップが分かるようにする
     map: lesson.steps.map((ls) => ({ number: ls.step.number, label: ls.display.label, kind: STEP_KIND_LABEL[ls.step.kind], question: hasQuestion(ls) })),
     files: lesson.changes.length,
+    // 問いなしモードでは、最初のカードを出さない (最後のカード1枚だけ)
+    plain: !!lesson.plain,
   };
 }
 
@@ -982,6 +988,9 @@ export function finalPayload(lesson: Lesson, concerns: Concern[] = []): Record<s
     last.set(c.command, c);
   }
   return {
+    plain: !!lesson.plain,
+    // 問いなしモードの解説 (Markdown)
+    report: lesson.report ?? '',
     // 変更の流れは、まとめの問いで見せていれば繰り返さない
     overall: lesson.recap ? '' : lesson.overall,
     notice: lesson.notice,

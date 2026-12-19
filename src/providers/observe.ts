@@ -26,6 +26,7 @@ const PURPOSES: Record<string, string> = {
   voice_fix: '説明文の言い回しの書き直し',
   step_question: '手順の途中の質問への回答',
   step_question_history: '手順の途中の質問への回答(作業の経緯から)',
+  change_report: '変更の解説の作成(問いなし)',
 };
 
 /** 大まかなトークン数 (ASCII は約3.5文字で1トークン、日本語などは1文字で1トークン) */

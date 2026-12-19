@@ -330,8 +330,9 @@ function lessonJson(name: string, prompt: string): unknown {
 
 function makeSession(cwd: string, state: ConversationState) {
   const posted: WalkMessage[] = [];
-  const session = new UnderstandSession({ cwd, state, post: (m) => posted.push(m), status: () => {} });
-  return { session, posted };
+  const logs: string[] = [];
+  const session = new UnderstandSession({ cwd, state, post: (m) => posted.push(m), status: () => {}, log: (t) => logs.push(t) });
+  return { session, posted, logs };
 }
 
 async function runWith(session: UnderstandSession, cwd: string, provider: Scripted, state: ConversationState, request: string, failed = false, level: LearnerLevel = 'intermediate') {
@@ -345,7 +346,7 @@ test('実装の依頼: 変更を取り置き、確定したコードから問い
   const cwd = makeRepo();
   const state = createConversationState();
   const provider = scripted(changeScript(cwd), lessonJson);
-  const { session, posted } = makeSession(cwd, state);
+  const { session, posted, logs } = makeSession(cwd, state);
   const historyBefore = () => JSON.stringify(state.messages);
 
   assert.equal(await runWith(session, cwd, provider, state, '税率を引数にして'), true);
@@ -476,6 +477,24 @@ test('実装の依頼: 変更を取り置き、確定したコードから問い
   assert.match(read(cwd, 'src/cart.ts'), /calcPrice\(item, 0\.1\)/);
   assert.equal(read(cwd, 'gen.txt'), 'generated\n');
   assert.ok(!session.holding);
+
+  // 操作ログ: 変更、問いの本文・選択肢・正解、回答の選択と正誤、まとめの問いと回答、反映した差分
+  assert.equal(logs[0], '変更:\n  gen.txt (新規) +1 -0\n  src/cart.ts +1 -1\n  src/price.ts +2 -2\n  コマンド(終了コード 0): echo generated > gen.txt');
+  const asked = logs.filter((l) => l.startsWith('問いを出す'));
+  // 問いの無いステップ (差分だけ見せるもの) は記録しない
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /^問いを出す\(ステップ 1\/3\): /);
+  assert.match(asked[0], /amount \* ［1］/);
+  assert.match(asked[0], /選択肢: 1\) .*\(1 - rate\)/);
+  assert.match(asked[0], new RegExp(`正解: ${correctIndex + 1}\\) \\(1 \\+ rate\\)`));
+  assert.match(asked[0], /影響の問い: .*\n {4}選択肢: .*src\/cart\.ts の cartTotal[\s\S]*正解: \d\) src\/cart\.ts の cartTotal/);
+  const answered = logs.filter((l) => l.startsWith('回答の答え合わせ'));
+  assert.equal(answered.length, 1);
+  assert.match(answered[0], new RegExp(`［1］選択: ${wrong + 1}\\) \\(1 - rate\\) → 不正解`));
+  assert.match(answered[0], /影響の問い 選択: \d\) src\/cart\.ts の cartTotal → 正解/);
+  assert.ok(logs.some((l) => /^まとめの問いを出す: src\/price\.ts の ［1］ で税率を引数に取り、呼び出し元の ［2］ を合わせる。\n {2}［1］選択肢: .* 正解: calcPrice/.test(l)));
+  assert.ok(logs.some((l) => /^まとめの問いの答え合わせ:\n {2}［1］選択: \d\) calcPrice → 正解\n {2}［2］選択: わからない → わからない$/.test(l)));
+  assert.match(logs[logs.length - 1], /^反映した差分:\n {2}--- gen\.txt \(新規\)\n {4}\+ ?generated[\s\S]*--- src\/price\.ts/);
 });
 
 test('基本: 1画面に問いは1つ。具体的な値と実際の行で問い、「わからない」のときは解説を開く', async () => {

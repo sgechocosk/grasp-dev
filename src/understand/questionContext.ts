@@ -119,6 +119,11 @@ function finalMaterial(lesson: Lesson): string[] {
   out.push('反映するファイル:', ...lesson.changes.map((c) => `- ${c.rel}${c.before === null ? ' (新規)' : c.after === null ? ' (削除)' : ''}`));
   if (lesson.verification) out.push(`動作確認: ${lesson.verification}`);
   for (const c of lesson.commands) out.push(`- ${c.ok ? '成功' : '失敗'}: ${c.command}${c.description ? ` (${c.description})` : ''}`);
+  // 問いなしモードのカードには、解説とファイルごとの差分が見えている
+  if (lesson.plain) {
+    if (lesson.report) out.push('解説:', lesson.report);
+    for (const c of lesson.changes) out.push(`差分(${c.rel}):`, truncate(showDiff(c.before ?? '', c.after ?? ''), MAX_DIFF_CHARS));
+  }
   return out;
 }
 
