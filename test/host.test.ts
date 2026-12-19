@@ -10,6 +10,7 @@ import type { CompletionRequest } from '../src/providers/provider';
 import { ProviderRegistry } from '../src/providers/provider';
 import { createDefaultToolRegistry } from '../src/tools';
 import { ChatViewProvider, describeActivity } from '../src/ui/chatViewProvider';
+import { renderHtml } from '../src/ui/html';
 import type { HostMessage, WebviewMessage } from '../src/ui/protocol';
 import { answers as dialogAnswers, dialogs, output, saveAnswers, saveDialogs, state as vscodeState } from './stubs/vscode';
 
@@ -20,7 +21,7 @@ const ORIGINAL = 'export function double(n: number): number {\n  return n * 2;\n
 const EMPTY = { understanding: '', acceptanceCriteria: [], overall: '', verification: '', steps: [], sites: [], items: [], fixes: [] };
 
 /** 画面のホストを、台本どおりに応答するプロバイダと、テスト用の画面で動かす */
-function harness(settings: Record<string, unknown> = {}, opts: { ask?: boolean; question?: boolean } = {}) {
+function harness(settings: Record<string, unknown> = {}, opts: { ask?: boolean; question?: boolean; report?: string } = {}) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grasp-host-'));
   fs.writeFileSync(path.join(cwd, 'calc.ts'), ORIGINAL);
   const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
@@ -48,11 +49,22 @@ function harness(settings: Record<string, unknown> = {}, opts: { ask?: boolean; 
       ];
   let i = 0;
   const seen: CompletionRequest[] = [];
+  /** 理解のための問い合わせ (JSON で答えさせるもの) の種類 */
+  const schemas: string[] = [];
+  const asked: CompletionRequest[] = [];
   const providers = new ProviderRegistry();
   providers.register(CONFIG.provider, () => ({
     id: 'scripted',
     async complete(req, onEvent) {
-      if (req.jsonSchema) return { message: reply(JSON.stringify(EMPTY)), usage: { inputTokens: 1200, outputTokens: 30, cachedTokens: 1024 } };
+      if (req.jsonSchema) {
+        schemas.push(req.jsonSchema.name);
+        asked.push(req);
+        const body =
+          req.jsonSchema.name === 'change_report' ? (opts.report === undefined ? 'not json' : JSON.stringify({ report: opts.report }))
+          : req.jsonSchema.name === 'step_question' ? JSON.stringify({ answer: '足し算で2倍にしています。', needsHistory: false })
+          : JSON.stringify(EMPTY);
+        return { message: reply(body), usage: { inputTokens: 1200, outputTokens: 30, cachedTokens: 1024 } };
+      }
       seen.push({ ...req, messages: [...req.messages] });
       const message = script[i++];
       if (message.content) onEvent({ type: 'text', delta: message.content });
@@ -89,7 +101,7 @@ function harness(settings: Record<string, unknown> = {}, opts: { ask?: boolean; 
     show: () => undefined,
   } as any);
   const send = (m: WebviewMessage) => (host as any).onMessage(m) as Promise<void>;
-  return { cwd, file, posted, send, seen, storage };
+  return { cwd, file, posted, send, seen, schemas, asked, storage, store };
 }
 
 const activities = (posted: HostMessage[]) => posted.flatMap((m) => (m.type === 'activity' && m.text ? [m.text] : []));
@@ -133,23 +145,46 @@ test('実行中: コマンドや編集は会話に出さず、作業の内容を
   assert.match(fs.readFileSync(h.file, 'utf8'), /n \+ n/);
 });
 
-test('出力パネル: 利用者の操作と API の呼び出しを、時刻つきで1行ずつ記録する。トークン数はテストモードのときだけ', async () => {
+test('出力パネル: 操作・依頼文・エージェントの終了・変更・反映した差分と、API の呼び出しを、時刻つきで記録する。トークン数はテストモードのときだけ', async () => {
   const h = harness();
   await h.send({ type: 'send', text: '足し算にして' });
   await h.send({ type: 'walk_answer', index: 0, blanks: [], next: [] });
   await h.send({ type: 'walk_next' });
-  // どの行にも時刻が付く
+  await h.send({ type: 'openFile', path: 'calc.ts', line: 2 });
+  await h.send({ type: 'walk_apply' });
+  // どの記録にも時刻が付く (複数行の記録は、2行目から字下げして続ける)
   assert.ok(output.every((l) => /^\d{1,2}:\d{2}/.test(l)), output.join('\n'));
   const lines = output.map((l) => l.replace(/^\S+( [AP]M)? /, ''));
-  // 操作は、何をしたかだけを残す (選んだ内容・書いた内容は残さない)
-  assert.deepEqual(lines.filter((l) => l.startsWith('操作')), ['操作 依頼を送信', '操作 問いに回答(1番目)', '操作 次へ進む']);
+  // 依頼の送信: そのときの動作モード・経験レベルと、依頼文
+  assert.equal(lines[0], '操作 依頼を送信(動作モード: 問いあり、経験レベル: 実務)\n  依頼文:\n    足し算にして');
+  assert.ok(lines.includes('エージェントの終了: 成功'), lines.join('\n'));
+  // 変更: ファイルと追加・削除の行数、実行したコマンドと終了コード
+  assert.ok(lines.includes('変更:\n  calc.ts +1 -1\n  コマンド(終了コード 2): echo secret-output && exit 2'), lines.join('\n'));
+  assert.ok(lines.includes('操作 ファイルを開く: calc.ts:2'));
+  // 反映したときは、その差分全体
+  const applied = lines.find((l) => l.startsWith('反映した差分:'));
+  assert.ok(applied && applied.includes('--- calc.ts') && /-\s+return n \* 2;/.test(applied) && /\+\s+return n \+ n;/.test(applied), applied);
+  assert.deepEqual(lines.filter((l) => l.startsWith('操作')).slice(1), ['操作 問いに回答(1番目)', '操作 次へ進む', '操作 ファイルを開く: calc.ts:2', '操作 反映']);
   // API の呼び出しは、モデルと目的だけ。トークン数は出さない
   const calls = lines.filter((l) => l.startsWith(CONFIG.model));
-  assert.equal(calls.length + 3, lines.length);
   assert.ok(calls.includes(`${CONFIG.model} 変更の理由と受け入れ条件の整理`), calls.join('\n'));
   assert.ok(calls.some((l) => l.startsWith(`${CONFIG.model} 調査と実装`)));
-  assert.ok(!lines.some((l) => /入力|出力|足し算/.test(l)), lines.join('\n'));
+  assert.ok(!calls.some((l) => /入力|出力/.test(l)), calls.join('\n'));
+  // API キーは書かない
+  assert.ok(!lines.some((l) => l.includes("'key'") || /\bkey\b/.test(l)), lines.join('\n'));
   assert.equal(dialogs.length, 0);
+});
+
+test('出力パネル: 実装の前に決めることの問い・選択肢と回答、ヒントと「くわしく」を開いたこと、停止を記録する', async () => {
+  const h = harness({}, { ask: true });
+  await h.send({ type: 'send', text: '2倍の計算を直して' });
+  await h.send({ type: 'walk_hint', walk: 1, target: { kind: 'step', index: 0 }, text: '［1］ヒント1/2: 掛け算と同じ結果' });
+  await h.send({ type: 'walk_more', walk: 1, target: { kind: 'step', index: 0 }, label: 'くわしく: この変更の役割と、変更前との違い' });
+  const lines = output.map((l) => l.replace(/^\S+( [AP]M)? /, ''));
+  assert.ok(lines.includes('実装の前に決めること:\n  1. どう計算しますか\n     1) 加算: n + n\n     2) シフト: n << 1'), lines.join('\n'));
+  assert.ok(lines.includes('操作 実装の前に決めることに回答\n  1. 加算'), lines.join('\n'));
+  assert.ok(lines.includes('操作 ヒントを開く(ステップ 1): ［1］ヒント1/2: 掛け算と同じ結果'));
+  assert.ok(lines.includes('操作 くわしくを開く(ステップ 1): くわしく: この変更の役割と、変更前との違い'));
 });
 
 test('テストモード: API を呼ぶ前に目的・モデル・想定トークン数を確認し、処理の中の確認を省ける', async () => {
@@ -163,7 +198,7 @@ test('テストモード: API を呼ぶ前に目的・モデル・想定トー�
   assert.ok(h.posted.some((m) => m.type === 'walk'));
   // テストモードでは、API の記録に使ったトークン数が付く。出力パネルに残すのは操作と API の記録だけ (ツールの使用は残さない)
   const logged = output.map((l) => l.replace(/^\S+( [AP]M)? /, ''));
-  assert.ok(logged.length > 0 && logged.every((l) => l.startsWith(CONFIG.model) || l.startsWith('操作 ')), logged.join('\n'));
+  assert.ok(logged.some((l) => l.startsWith(CONFIG.model)), logged.join('\n'));
   assert.ok(logged.includes(`${CONFIG.model} 変更の理由と受け入れ条件の整理 入力1,200(キャッシュ1,024) 出力30`), logged.join('\n'));
 
   // 次の処理では、また確認する。取り消すと API を呼ばずに止まる
@@ -238,4 +273,101 @@ test('以前の設定「編集・実行前に確認」は、コマンド実行�
   assert.equal(describeActivity('Grep', { pattern: 'calcPrice\\(' }, '/w'), 'コードを検索しています: calcPrice\\(');
   assert.equal(describeActivity('Write', { file_path: '/w/a.ts' }, '/w'), 'コードを書き換えています');
   assert.equal(describeActivity('TodoWrite', {}, '/w'), '作業の段取りを整理しています');
+});
+
+const walkMessages = (posted: HostMessage[]) => posted.flatMap((m) => (m.type === 'walk' ? [m.message] : []));
+
+test('問いなし: 手順も問いも作らず、解説・差分・コマンドを最後のカード1枚に出し、すぐに反映できる', async () => {
+  const report = '## 概要\n2倍の計算を足し算にしました。\n\n- calc.ts: `n * 2` を `n + n` に変えました。';
+  const h = harness({ 'graspDev.reviewMode': 'plain' }, { report });
+  await h.send({ type: 'ready' });
+  assert.equal((h.posted[0] as any).state.reviewMode, 'plain');
+  await h.send({ type: 'send', text: '足し算にして' });
+
+  // 手順・問いの組み立ては呼ばない。解説は作業した会話の続きとして書かせる
+  assert.deepEqual(h.schemas, ['change_report']);
+  const fork = h.asked[0];
+  assert.equal(fork.system, h.seen[0].system);
+  assert.match(fork.messages[0].content as string, /^足し算にして/);
+  assert.ok(fork.messages.some((m) => m.role === 'assistant' && m.content === '足し算に変えました。'));
+  const prompt = fork.messages[fork.messages.length - 1].content as string;
+  assert.match(prompt, /1\. 概要[\s\S]*2\. 変更したファイルごと[\s\S]*3\. ほかに影響する場所[\s\S]*4\. 動作確認/);
+  assert.match(prompt, /calc\.ts \+1 -1/);
+  assert.match(prompt, /20行程度/);
+  const walk = walkMessages(h.posted);
+  assert.deepEqual(walk.map((m) => m.type), ['walk_start', 'walk_final']);
+  assert.equal((walk[0] as any).view.plain, true);
+  const final = (walk[1] as any).view;
+  assert.equal(final.plain, true);
+  assert.equal(final.report, report);
+  assert.match(final.files[0].diff, /-\s+return n \* 2;\n\+\s+return n \+ n;/);
+  assert.deepEqual(final.commands.map((c: any) => [c.command, c.ok]), [['echo secret-output && exit 2', false]]);
+  // 実装の報告そのものは出さない (解説が代わりになる)
+  assert.ok(!h.posted.some((m) => m.type === 'event' && m.event.type === 'assistant_end'));
+  assert.equal(fs.readFileSync(h.file, 'utf8'), ORIGINAL);
+
+  // 最後のカードで、画面の一部を選んで質問できる (読み取り専用: 取り置きと会話は変わらない)
+  const messages = JSON.stringify((h as any).seen.length);
+  await h.send({ type: 'walk_question', id: 'q1', walk: 1, target: { kind: 'final' }, selection: 'n + n', question: 'なぜ足し算?' });
+  const answer = h.posted.find((m) => m.type === 'walk_question_answer') as any;
+  assert.equal(answer.text, '足し算で2倍にしています。');
+  assert.equal(JSON.stringify((h as any).seen.length), messages);
+  assert.equal(fs.readFileSync(h.file, 'utf8'), ORIGINAL);
+
+  // 反映はすぐに押せる
+  await h.send({ type: 'walk_apply' });
+  assert.match(fs.readFileSync(h.file, 'utf8'), /n \+ n/);
+
+  const lines = output.map((l) => l.replace(/^\S+( [AP]M)? /, ''));
+  assert.equal(lines[0], '操作 依頼を送信(動作モード: 問いなし、経験レベル: 実務)\n  依頼文:\n    足し算にして');
+  assert.ok(lines.includes(`表示した解説:\n${report.split('\n').map((l) => `  ${l}`).join('\n')}`), lines.join('\n'));
+  assert.ok(lines.includes('画面の一部を選んで質問(最後のカード):\n  選んだ部分: n + n\n  質問: なぜ足し算?\n  答え:\n    足し算で2倍にしています。'), lines.join('\n'));
+  assert.ok(lines.includes(`${CONFIG.model} 変更の解説の作成(問いなし)`), lines.join('\n'));
+  assert.ok(lines.some((l) => l.startsWith('反映した差分:')));
+});
+
+test('問いなし: 解説を作れなければ、エージェントの最後の応答をそのまま出す', async () => {
+  const h = harness({ 'graspDev.reviewMode': 'plain' });
+  await h.send({ type: 'send', text: '足し算にして' });
+  const final = walkMessages(h.posted).find((m) => m.type === 'walk_final') as any;
+  assert.equal(final.view.report, '足し算に変えました。');
+  await h.send({ type: 'walk_discard' });
+  assert.equal(fs.readFileSync(h.file, 'utf8'), ORIGINAL);
+  assert.ok(walkMessages(h.posted).some((m) => m.type === 'walk_done' && m.outcome === 'discarded'));
+});
+
+test('問いなし: 変更の無い依頼は、問いを作らずに応答をそのまま表示する', async () => {
+  const h = harness({ 'graspDev.reviewMode': 'plain' }, { question: true });
+  await h.send({ type: 'send', text: 'こんにちは' });
+  assert.deepEqual(h.schemas, []);
+  assert.ok(!h.posted.some((m) => m.type === 'walk'));
+  assert.deepEqual(h.posted.flatMap((m) => (m.type === 'event' && m.event.type === 'assistant_end' ? [m.event.text] : [])), ['こんにちは。']);
+});
+
+test('動作モードの切り替えは保存して記録し、取り置き中の手順には効かない', async () => {
+  const h = harness();
+  await h.send({ type: 'send', text: '足し算にして' });
+  await h.send({ type: 'setReviewMode', mode: 'plain' });
+  await h.send({ type: 'setReviewMode', mode: 'unknown' });
+  assert.equal(h.store.get('graspDev.reviewMode'), 'plain');
+  assert.equal(h.store.has('graspDev.permissionMode'), false);
+  const states = h.posted.filter((m) => m.type === 'state') as any[];
+  assert.equal(states[states.length - 1].state.reviewMode, 'plain');
+  // 問いありで始めた手順は、たどり終えるまで反映できないまま
+  await h.send({ type: 'walk_apply' });
+  assert.equal(fs.readFileSync(h.file, 'utf8'), ORIGINAL);
+  await h.send({ type: 'walk_next' });
+  await h.send({ type: 'walk_apply' });
+  assert.match(fs.readFileSync(h.file, 'utf8'), /n \+ n/);
+  const lines = output.map((l) => l.replace(/^\S+( [AP]M)? /, ''));
+  assert.ok(lines.includes('操作 動作モードを切り替え: 問いなし'), lines.join('\n'));
+});
+
+test('設定パネル: 動作モードとコマンド実行前の確認を置き、入力欄の下からはセレクタを除く', () => {
+  const html = renderHtml({ scriptUri: '', styleUri: '', cspSource: '', nonce: 'n' });
+  const settings = html.slice(html.indexOf('<div id="settings"'), html.indexOf('<div id="messages"'));
+  const composer = html.slice(html.indexOf('<div id="composer"'));
+  assert.match(settings, /<select id="reviewMode">[\s\S]*value="quiz">問いあり[\s\S]*value="plain">問いなし/);
+  assert.match(settings, /コマンド実行前の確認<\/label>\s*<select id="mode">[\s\S]*value="acceptEdits"[\s\S]*value="bypassPermissions"/);
+  assert.ok(!composer.includes('<select'));
 });

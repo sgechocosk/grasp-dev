@@ -8,7 +8,7 @@
   const statusEl = $('status');
   const MAX_SHOWN_OUTPUT = 8000;
 
-  let state = { hasKey: true, busy: false, permissionMode: 'acceptEdits', hasWorkspace: true, level: 'intermediate', testMode: false };
+  let state = { hasKey: true, busy: false, permissionMode: 'acceptEdits', hasWorkspace: true, level: 'intermediate', reviewMode: 'quiz', testMode: false };
   let activity = ''; // いま行っている作業 (ホストから届く1行の文)
   let settingsOpen = false;
   let streaming = null; // { el, text, scheduled }
@@ -485,14 +485,15 @@
     box.appendChild(hintBtn);
     const hints = el('div', 'qhints');
     box.appendChild(hints);
-    // 手がかりは段階的に: 概念 → 考え方 → 手がかりの場所 → 誤りの選択肢を1つ消す
-    const stages = b.hints.map((h) => () => addHint(hints, h));
+    // 手がかりは段階的に: 概念 → 考え方 → 手がかりの場所 → 誤りの選択肢を1つ消す。どれも、記録のために開いた内容を返す
+    const stages = b.hints.map((h) => () => { addHint(hints, h); return h; });
     if (b.clue) {
       stages.push(() => {
         const d = el('div', 'wtext');
         d.appendChild(fileLink(b.clue.path, b.clue.line));
         d.appendChild(document.createTextNode(b.clue.note ? ` — ${b.clue.note}` : ''));
         addHint(hints, d);
+        return `手がかりの場所 ${b.clue.path}:${b.clue.line}${b.clue.note ? ` — ${b.clue.note}` : ''}`;
       });
     }
     if (b.eliminate) {
@@ -508,14 +509,17 @@
           st.refresh();
         }
         const shown = b.labels ? b.labels[b.eliminate.index] : b.options[b.eliminate.index];
-        addHint(hints, `「${shown}」は違います。${b.eliminate.note || ''}`);
+        const text = `「${shown}」は違います。${b.eliminate.note || ''}`;
+        addHint(hints, text);
+        return text;
       });
     }
     let used = 0;
     if (!stages.length) hintBtn.remove();
     hintBtn.addEventListener('click', () => {
       if (st.locked || used >= stages.length) return;
-      stages[used++]();
+      const text = stages[used++]();
+      logHint(st, `［${k + 1}］ヒント${used}/${stages.length}: ${text}`);
       if (used >= stages.length) hintBtn.remove();
     });
     st.blankBoxes[k] = box;
@@ -584,15 +588,28 @@
     if (q.hint) {
       const hintBtn = el('button', 'link');
       hintBtn.textContent = '探し方のヒントを見る';
-      hintBtn.addEventListener('click', () => { addHint(sec, q.hint); hintBtn.remove(); });
+      hintBtn.addEventListener('click', () => { addHint(sec, q.hint); hintBtn.remove(); logHint(st, `探し方のヒント: ${q.hint}`); });
       sec.appendChild(hintBtn);
     }
     return sec;
   }
 
+  /** ヒントと「くわしく」は画面の中だけで開くので、記録のためにホストへ知らせる */
+  function logHint(st, text) {
+    vscode.postMessage({ type: 'walk_hint', walk: st.walk, target: { kind: 'step', index: st.view.index }, text });
+  }
+  function trackMore(w, st, box) {
+    let told = false;
+    box.addEventListener('toggle', () => {
+      if (!box.open || told) return;
+      told = true;
+      vscode.postMessage({ type: 'walk_more', walk: w.id, target: { kind: 'step', index: st.view.index }, label: box.querySelector('summary').textContent });
+    });
+  }
+
   function addStep(w, v) {
     const reading = w.kind === 'reading';
-    const st = { view: v, chosen: [], next: new Set(), nextUnknown: false, review: [], blankEls: [], blankBoxes: [], optEls: [], locked: false, refresh: () => {} };
+    const st = { walk: w.id, view: v, chosen: [], next: new Set(), nextUnknown: false, review: [], blankEls: [], blankBoxes: [], optEls: [], locked: false, refresh: () => {} };
     const card = el('section', 'wstep');
     card.dataset.target = 'step';
     card.dataset.index = String(v.index);
@@ -736,6 +753,7 @@
         d.diffs.forEach((x) => sec.appendChild(diffBlock(x)));
         box.appendChild(sec);
       }
+      trackMore(w, st, box);
       st.reveal.appendChild(box);
     }
     if ((r.checks || []).length) {
@@ -757,6 +775,7 @@
         });
         box.appendChild(sec);
       });
+      trackMore(w, st, box);
       st.reveal.appendChild(box);
     }
     // 続けて流しているステップには、進むボタンを置かない (次の問い・まとめ・最後まで自動で進む)
@@ -867,8 +886,10 @@
   function addFinal(w, f) {
     const card = el('section', 'wstep wfinal');
     card.dataset.target = 'final';
-    card.appendChild(textBlock('wlabel', '変更の全体像'));
+    card.appendChild(textBlock('wlabel', f.plain ? '変更の内容' : '変更の全体像'));
     if (f.notice) card.appendChild(textBlock('attn', f.notice));
+    // 問いなしモードの解説は、会話の応答と同じ Markdown 表示にする
+    if (f.report) card.appendChild(el('div', 'msg assistant freport', renderMarkdown(f.report)));
     if (f.overall) card.appendChild(textBlock('', f.overall));
 
     if (f.criteria.length) {
@@ -966,9 +987,14 @@
       const box = el('div', 'walk');
       box.dataset.walk = String(m.walk);
       // started: 最初のステップを出したか (最初だけは、全体の流れを画面の上に合わせる)
-      const w = { el: box, kind: v.kind, steps: new Map(), hold: false, started: false };
+      // 問いなしモードでは最初のカードを出さず、最後のカード1枚だけを見せる (最初から、ふつうの動かし方にする)
+      const w = { id: m.walk, el: box, kind: v.kind, steps: new Map(), hold: false, started: !!v.plain };
       walks.set(m.walk, w);
       setWalking(true);
+      if (v.plain) {
+        append(box);
+        return;
+      }
       const head = el('section', 'wstep wstart');
       head.dataset.target = 'start';
       head.appendChild(textBlock('wlabel', v.kind === 'reading' ? '何を理解するか' : '要件の整理'));
@@ -1044,7 +1070,7 @@
   let askSeq = 0;
   const askBoxes = new Map(); // 質問の番号 → { box, wait }
   /** 質問の欄を置く場所の目安になる、ひとまとまりの部分 (選んだ部分を含むもの) */
-  const ANCHORS = '.kbox, .qcode, .wdiff, .wtext, .maprow, .crow, .frow, .cmdrow, .site, .wfiles, details';
+  const ANCHORS = '.kbox, .qcode, .wdiff, .wtext, .maprow, .crow, .frow, .cmdrow, .site, .wfiles, details, .freport > *';
   const short = (text, max) => (text.length > max ? text.slice(0, max) + '…' : text);
 
   /** いま選んでいる部分が、たどっている途中の手順の1枚のカードの中なら、その情報を返す */
@@ -1238,6 +1264,7 @@
     sendEl.classList.toggle('stop', s.busy);
     $('mode').value = s.permissionMode;
     $('level').value = s.level;
+    $('reviewMode').value = s.reviewMode;
     $('testMode').checked = s.testMode;
     $('capture').hidden = !s.testMode;
     if (!s.busy) activity = '';
@@ -1336,6 +1363,7 @@
   $('testMode').addEventListener('change', (e) => vscode.postMessage({ type: 'setTestMode', on: e.target.checked }));
   $('capture').addEventListener('click', () => vscode.postMessage({ type: 'capture_request' }));
   $('level').addEventListener('change', (e) => vscode.postMessage({ type: 'setLevel', level: e.target.value }));
+  $('reviewMode').addEventListener('change', (e) => vscode.postMessage({ type: 'setReviewMode', mode: e.target.value }));
   const saveKey = () => {
     const key = $('keyInput').value.trim();
     if (!key) return;
